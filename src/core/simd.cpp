@@ -90,29 +90,72 @@ inline char *put_utf8(char *o, std::uint32_t cp) {
     return o;
 }
 
-// ---- scalar (the reference; same bytes as the original decode_latin1 / decode_windows_1252) --------------------------------
-std::size_t latin1_scalar(const std::uint8_t *in, std::size_t n, char *out) {
-    char *w = out;
-    for (std::size_t i = 0; i < n; ++i) {
-        const std::uint8_t b = in[i];
-        if (b < 0x80) {
-            *w++ = static_cast<char>(b);
-        } else {
-            *w++ = static_cast<char>(0xc0 | (b >> 6));
-            *w++ = static_cast<char>(0x80 | (b & 0x3f));
+// ---- scalar (the reference result; same bytes as the original decode_latin1 / decode_windows_1252) --------------------------
+// Branch-free: a 256-entry table gives the UTF-8 bytes of every input byte and their count, so mixed text (where a branch on
+// "is it ASCII" is unpredictable) runs at the same speed as ASCII. Each step stores two (Latin-1) or four (Windows-1252) bytes
+// and advances by the real length; the last byte is stored with its exact length, so nothing is written past the output the
+// caller sized (Latin-1: exact; Windows-1252: 3 bytes per input byte).
+struct ByteTab {
+    std::uint32_t v[256];
+    std::uint8_t len[256];
+    explicit ByteTab(bool cp1252) {
+        for (int b = 0; b < 256; ++b) {
+            char buf[4] = {0, 0, 0, 0};
+            const std::uint32_t cp = (cp1252 && b >= 0x80 && b <= 0x9f) ? kHigh1252[b - 0x80] : static_cast<std::uint32_t>(b);
+            const char *e = put_utf8(buf, cp);
+            len[b] = static_cast<std::uint8_t>(e - buf);
+            std::memcpy(&v[b], buf, 4); // little-endian store order = byte order in memory
         }
     }
+};
+const ByteTab &tab_latin1() { static const ByteTab t(false); return t; }
+const ByteTab &tab_cp1252() { static const ByteTab t(true); return t; }
+
+std::size_t latin1_scalar(const std::uint8_t *in, std::size_t n, char *out) {
+    if (n == 0) return 0;
+    const ByteTab &t = tab_latin1();
+    char *w = out;
+    std::size_t i = 0;
+    while (i + 9 <= n) { // eight bytes at a time; all-ASCII groups are copied whole
+        std::uint64_t x;
+        std::memcpy(&x, in + i, 8);
+        if (!(x & 0x8080808080808080ULL)) { std::memcpy(w, in + i, 8); w += 8; i += 8; continue; }
+        for (int k = 0; k < 8; ++k, ++i) { // a byte follows the group, so >= 2 outputs remain: a 2-byte store stays inside
+            const std::uint16_t v = static_cast<std::uint16_t>(t.v[in[i]]);
+            std::memcpy(w, &v, 2);
+            w += t.len[in[i]];
+        }
+    }
+    for (; i + 1 < n; ++i) {
+        const std::uint16_t v = static_cast<std::uint16_t>(t.v[in[i]]);
+        std::memcpy(w, &v, 2);
+        w += t.len[in[i]];
+    }
+    std::memcpy(w, &t.v[in[i]], t.len[in[i]]);
+    w += t.len[in[i]];
     return static_cast<std::size_t>(w - out);
 }
 
 std::size_t cp1252_scalar(const std::uint8_t *in, std::size_t n, char *out) {
+    if (n == 0) return 0;
+    const ByteTab &t = tab_cp1252();
     char *w = out;
-    for (std::size_t i = 0; i < n; ++i) {
-        const std::uint8_t b = in[i];
-        if (b < 0x80) *w++ = static_cast<char>(b);
-        else if (b <= 0x9f) w = put_utf8(w, kHigh1252[b - 0x80]);
-        else w = put_utf8(w, b);
+    std::size_t i = 0;
+    while (i + 9 <= n) {
+        std::uint64_t x;
+        std::memcpy(&x, in + i, 8);
+        if (!(x & 0x8080808080808080ULL)) { std::memcpy(w, in + i, 8); w += 8; i += 8; continue; }
+        for (int k = 0; k < 8; ++k, ++i) { // 3 bytes of room per remaining input byte: a 4-byte store stays inside
+            std::memcpy(w, &t.v[in[i]], 4);
+            w += t.len[in[i]];
+        }
     }
+    for (; i + 1 < n; ++i) {
+        std::memcpy(w, &t.v[in[i]], 4);
+        w += t.len[in[i]];
+    }
+    std::memcpy(w, &t.v[in[i]], t.len[in[i]]);
+    w += t.len[in[i]];
     return static_cast<std::size_t>(w - out);
 }
 
@@ -158,8 +201,12 @@ CE_AVX2 std::size_t convert_avx2(const std::uint8_t *in, std::size_t n, char *ou
         if (Cp1252) {
             const __m128i c1 = _mm_cmpeq_epi8(_mm_and_si128(v, _mm_set1_epi8(static_cast<char>(0xE0))), _mm_set1_epi8(static_cast<char>(0x80)));
             if (_mm_movemask_epi8(c1)) {
-                w += cp1252_scalar(in + i, 16, w);
-                i += 16;
+                // C1 bytes come in clusters: hand a whole window to the branch-free table loop, not one block at a time (64 bytes
+                // for a stray C1 byte, 256 when this block already holds two or more, i.e. the text is dense in them)
+                const std::size_t win = __builtin_popcount(static_cast<unsigned>(_mm_movemask_epi8(c1))) >= 2 ? 256 : 64;
+                const std::size_t m = (n - i >= win && static_cast<std::size_t>(out + out_cap - w) >= 3 * win) ? win : 16;
+                w += cp1252_scalar(in + i, m, w);
+                i += m;
                 continue;
             }
         }
@@ -289,8 +336,10 @@ std::size_t convert_neon(const std::uint8_t *in, std::size_t n, char *out, std::
         if (Cp1252) {
             const uint8x16_t c1 = vceqq_u8(vandq_u8(v, vdupq_n_u8(0xE0)), vdupq_n_u8(0x80));
             if (vmaxvq_u8(c1)) {
-                w += cp1252_scalar(in + i, 16, w);
-                i += 16;
+                const std::size_t win = vaddvq_u8(vshrq_n_u8(c1, 7)) >= 2 ? 256 : 64;
+                const std::size_t m = (n - i >= win && static_cast<std::size_t>(out + out_cap - w) >= 3 * win) ? win : 16;
+                w += cp1252_scalar(in + i, m, w);
+                i += m;
                 continue;
             }
         }
