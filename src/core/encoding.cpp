@@ -8,30 +8,13 @@
 #include <vector>
 
 #include "ce/error.hpp"
+#include "ce/simd.hpp"
 
 namespace ce {
 
 namespace {
 
-void append_utf8(std::string &out, std::uint32_t codepoint) {
-    if (codepoint <= 0x7f) {
-        out.push_back(static_cast<char>(codepoint));
-    } else if (codepoint <= 0x7ff) {
-        out.push_back(static_cast<char>(0xc0 | (codepoint >> 6)));
-        out.push_back(static_cast<char>(0x80 | (codepoint & 0x3f)));
-    } else if (codepoint <= 0xffff) {
-        out.push_back(static_cast<char>(0xe0 | (codepoint >> 12)));
-        out.push_back(static_cast<char>(0x80 | ((codepoint >> 6) & 0x3f)));
-        out.push_back(static_cast<char>(0x80 | (codepoint & 0x3f)));
-    } else {
-        out.push_back(static_cast<char>(0xf0 | (codepoint >> 18)));
-        out.push_back(static_cast<char>(0x80 | ((codepoint >> 12) & 0x3f)));
-        out.push_back(static_cast<char>(0x80 | ((codepoint >> 6) & 0x3f)));
-        out.push_back(static_cast<char>(0x80 | (codepoint & 0x3f)));
-    }
-}
-
-// Same bytes as append_utf8, written through a pointer into a buffer the caller sized for the worst case.
+// Appends one code point as UTF-8 through a pointer into a buffer the caller sized for the worst case.
 inline char *put_utf8(char *o, std::uint32_t codepoint) {
     if (codepoint <= 0x7f) {
         *o++ = static_cast<char>(codepoint);
@@ -203,32 +186,11 @@ std::string decode_utf16(const std::vector<std::uint8_t> &data, std::size_t offs
     return out;
 }
 
-std::uint32_t windows_1252_codepoint(std::uint8_t byte) {
-    static constexpr std::uint32_t high[32] = {
-        0x20ac, 0xfffd, 0x201a, 0x0192, 0x201e, 0x2026, 0x2020, 0x2021, 0x02c6, 0x2030, 0x0160,
-        0x2039, 0x0152, 0xfffd, 0x017d, 0xfffd, 0xfffd, 0x2018, 0x2019, 0x201c, 0x201d, 0x2022,
-        0x2013, 0x2014, 0x02dc, 0x2122, 0x0161, 0x203a, 0x0153, 0xfffd, 0x017e, 0x0178,
-    };
-    if (byte >= 0x80 && byte <= 0x9f) {
-        return high[byte - 0x80];
-    }
-    return byte;
-}
-
 std::string decode_windows_1252(const std::vector<std::uint8_t> &data, std::size_t offset) {
     const std::size_t count = data.size() - offset;
     std::string out(count * 3, '\0');   // at most 3 bytes per input byte
-    char *o = out.data();
-    const std::uint8_t *in = data.data() + offset;
-    for (std::size_t i = 0; i < count; ++i) {
-        const std::uint8_t b = in[i];
-        if (b < 0x80) {
-            *o++ = static_cast<char>(b);
-        } else {
-            o = put_utf8(o, windows_1252_codepoint(b));
-        }
-    }
-    out.resize(static_cast<std::size_t>(o - out.data()));
+    // Run-time dispatched (AVX-512 / AVX2 / NEON / scalar), byte-identical on every path (ce/simd.hpp).
+    out.resize(simd::cp1252_to_utf8(data.data() + offset, count, out.data()));
     return out;
 }
 
@@ -236,21 +198,8 @@ std::string decode_latin1(const std::vector<std::uint8_t> &data, std::size_t off
     // Every byte below 0x80 is itself; every other byte becomes two bytes (U+0080..U+00FF).
     const std::uint8_t *in = data.data() + offset;
     const std::size_t count = data.size() - offset;
-    std::size_t high = 0;
-    for (std::size_t i = 0; i < count; ++i) {
-        high += in[i] >= 0x80 ? 1 : 0;
-    }
-    std::string out(count + high, '\0');
-    char *w = out.data();
-    for (std::size_t i = 0; i < count; ++i) {
-        const std::uint8_t b = in[i];
-        if (b < 0x80) {
-            *w++ = static_cast<char>(b);
-        } else {
-            *w++ = static_cast<char>(0xc0 | (b >> 6));
-            *w++ = static_cast<char>(0x80 | (b & 0x3f));
-        }
-    }
+    std::string out(simd::latin1_utf8_length(in, count), '\0');
+    simd::latin1_to_utf8(in, count, out.data());
     return out;
 }
 

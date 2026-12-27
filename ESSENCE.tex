@@ -35,5 +35,6 @@ Place \code{src\_EpubEngine} (with submodules) inside the big project and call \
 \item Library, not tool: the reusable product is \code{ce\_core}; the CLI is a thin driver, hence \code{test\_}.
 \item The manifest keeps only name, description, version, language: the former \code{platforms}/\code{build} entries pointed at scripts that no longer live here.
 \item The CMake project is still called \code{calibreEngine} (internal name); renaming it would change cache and version-header names for no gain.
+\item 2026-12-27: \code{ce/simd.hpp} + \code{src/core/simd.cpp} add run-time dispatched (AVX-512 VBMI2, AVX2, NEON, scalar fallback) Latin-1 and Windows-1252 to UTF-8 kernels used by \code{decode\_text}. The engine stays standalone (own tiny dispatcher, no dependency on ArchiveEngine). Output is byte-identical to the scalar path on every ISA; no global \code{-mavx2}, each kernel carries its own target attribute.
 \end{itemize}
 \end{document}

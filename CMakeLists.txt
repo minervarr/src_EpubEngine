@@ -111,6 +111,7 @@ add_library(ce_core STATIC
   src/core/html.cpp
   src/core/css.cpp
   src/core/encoding.cpp
+  src/core/simd.cpp
   src/formats/epub.cpp
   src/output/markdown.cpp
   src/output/layout.cpp
